@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, db, guard, hr, knowledge, llm, retrieval, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
@@ -31,6 +31,9 @@ def require_tenant(tenant_id: str | None) -> str:
 def require_hr(role: str | None) -> None:
     if role != "hr":
         raise HTTPException(status_code=403, detail="apenas o RH da empresa pode gerenciar documentos")
+
+
+NOT_FOUND = "Não encontrei essa informação nos documentos da sua empresa."
 
 
 def parse_model_output(text: str) -> tuple[str, list[str]]:
@@ -103,6 +106,10 @@ def ask(body: AskRequest,
         titles = {c["doc_id"]: c["title"] for c in chunks}
         sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
                    if doc_id in titles]
+        if guard.unsafe_output(answer):
+            # Última barreira do INC-05 (ADR 0004): resposta que pede credencial para fora não é entregue nem cacheada.
+            span.set_attribute("app.guard.output_blocked", True)
+            answer, sources, cacheable = NOT_FOUND, [], False
         response = {"answer": answer, "sources": sources}
 
         if cacheable:
@@ -128,6 +135,13 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
+    findings = guard.inspect_document(body.title, body.content)
+    if findings:
+        # Defesa primária do INC-05 (ADR 0004): conteúdo hostil não entra na base, no índice nem nos caches.
+        raise HTTPException(status_code=422, detail={
+            "message": "documento recusado: contém conteúdo que seria tratado como instrução pelo assistente "
+                       "ou pede credenciais para um destino externo; corrija o documento e publique de novo",
+            "findings": findings})
     knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
     return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
 
