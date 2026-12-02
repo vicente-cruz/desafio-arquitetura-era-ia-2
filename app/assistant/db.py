@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 
 CREATE TABLE IF NOT EXISTS answer_cache (
     cache_key  TEXT PRIMARY KEY,
+    tenant_id  TEXT NOT NULL,
     question   TEXT NOT NULL,
     response   JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -37,11 +38,17 @@ CREATE TABLE IF NOT EXISTS answer_cache (
 
 CREATE TABLE IF NOT EXISTS semantic_cache (
     id         BIGSERIAL PRIMARY KEY,
+    tenant_id  TEXT NOT NULL,
     question   TEXT NOT NULL,
     embedding  VECTOR({config.EMBEDDING_DIMENSIONS}) NOT NULL,
     response   JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Volume anterior à correção do INC-01: a coluna entra vazia e as linhas antigas nunca casam com
+-- uma empresa (não são servidas). Não há migração do conteúdo antigo.
+ALTER TABLE answer_cache ADD COLUMN IF NOT EXISTS tenant_id TEXT;
+ALTER TABLE semantic_cache ADD COLUMN IF NOT EXISTS tenant_id TEXT;
 """
 
 

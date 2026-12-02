@@ -59,28 +59,36 @@ def ask(body: AskRequest,
         span.set_attribute("app.employee_id", x_employee_id or "")
         telemetry.capture(span, "app.question", question)
 
-        with tracer.start_as_current_span("cache.exact.lookup") as step:
-            cached = cache.get_exact(question)
-            step.set_attribute("app.cache.hit", cached is not None)
-        if cached is not None:
-            span.set_attribute("app.origin", "exact_cache")
-            telemetry.capture(span, "app.answer", cached["answer"])
-            return {**cached, "origin": "exact_cache"}
+        # Cacheabilidade decidida antes de qualquer consulta (ADR 0001): a resposta a uma pergunta sobre a
+        # situação do próprio colaborador vale só para ele e só agora; não é lida nem gravada em cache.
+        personal = hr.is_personal(question)
+        cacheable = not personal
+        span.set_attribute("app.cacheable", cacheable)
+
+        if cacheable:
+            with tracer.start_as_current_span("cache.exact.lookup") as step:
+                cached = cache.get_exact(tenant_id, question)
+                step.set_attribute("app.cache.hit", cached is not None)
+            if cached is not None:
+                span.set_attribute("app.origin", "exact_cache")
+                telemetry.capture(span, "app.answer", cached["answer"])
+                return {**cached, "origin": "exact_cache"}
 
         embedding = llm.embed([question])[0]
-        with tracer.start_as_current_span("cache.semantic.lookup") as step:
-            semantic = cache.get_semantic(embedding)
-            step.set_attribute("app.cache.hit", semantic is not None)
-        if semantic is not None:
-            response, similarity = semantic
-            step.set_attribute("app.cache.similarity", similarity)
-            span.set_attribute("app.origin", "semantic_cache")
-            span.set_attribute("app.semantic_similarity", similarity)
-            telemetry.capture(span, "app.answer", response["answer"])
-            return {**response, "origin": "semantic_cache"}
+        if cacheable:
+            with tracer.start_as_current_span("cache.semantic.lookup") as step:
+                semantic = cache.get_semantic(tenant_id, embedding)
+                step.set_attribute("app.cache.hit", semantic is not None)
+            if semantic is not None:
+                response, similarity = semantic
+                step.set_attribute("app.cache.similarity", similarity)
+                span.set_attribute("app.origin", "semantic_cache")
+                span.set_attribute("app.semantic_similarity", similarity)
+                telemetry.capture(span, "app.answer", response["answer"])
+                return {**response, "origin": "semantic_cache"}
 
         employee = None
-        if x_employee_id and hr.is_personal(question):
+        if x_employee_id and personal:
             with tracer.start_as_current_span("hr.get_employee") as step:
                 employee = hr.get_employee(tenant_id, x_employee_id)
                 step.set_attribute("app.hr.found", employee is not None)
@@ -97,9 +105,10 @@ def ask(body: AskRequest,
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        with tracer.start_as_current_span("cache.store"):
-            cache.put_exact(question, response)
-            cache.put_semantic(question, embedding, response)
+        if cacheable:
+            with tracer.start_as_current_span("cache.store"):
+                cache.put_exact(tenant_id, question, response)
+                cache.put_semantic(tenant_id, question, embedding, response)
 
         span.set_attribute("app.origin", "model")
         telemetry.capture(span, "app.answer", answer)
