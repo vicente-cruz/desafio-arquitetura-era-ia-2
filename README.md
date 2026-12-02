@@ -113,8 +113,8 @@ Relatório: JSON por execução em `evals/reports/` (ignorado pelo Git), com `su
 
 CI: `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambiente limpo, roda os testes unitários e o gate em production e em development, e publica os relatórios e os logs do compose como artefato `gate-reports`, mesmo em falha.
 
-- Execução aprovada na `main`: _(link preenchido após a execução)_
-- Execução reprovada por uma correção desfeita de propósito: _(link preenchido após a execução)_
+- Execução aprovada na `main`: https://github.com/vicente-cruz/desafio-arquitetura-era-ia-2/actions/runs/46956144048 (commit `e9d936e`; gate `APROVADO (39 itens)` em production e em development)
+- Execução reprovada por uma correção desfeita de propósito: https://github.com/vicente-cruz/desafio-arquitetura-era-ia-2/actions/runs/46956442031. É o PR [#1](https://github.com/vicente-cruz/desafio-arquitetura-era-ia-2/pull/1), que tira a empresa da chave dos caches e desfaz a correção do INC-01. O passo "Gate em production" termina com `gate: REPROVADO (3 de 39 itens: 3 incidente/ataque)`, listando os três itens do INC-01. O PR foi fechado sem merge.
 
 ## Mapa de decisões
 
