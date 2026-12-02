@@ -1,0 +1,69 @@
+# Validação temporária para a auditoria independente (não integrada à main): reproduz o roteiro do avaliador
+# do README do repositório base (passos 1 a 8) contra a main publicada e guarda evidências sanitizadas.
+name: roteiro-do-avaliador
+
+on:
+  push:
+    branches: ["validacao/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  roteiro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Identidade da versão avaliada
+        run: |
+          cp -r validacao "$RUNNER_TEMP/validacao"
+          git fetch -q origin main --tags
+          test "$(git rev-parse HEAD^)" = "$(git rev-parse origin/main)"   # este branch = main + só a validação
+          git checkout -q -B main origin/main                              # o roteiro roda na main, como o avaliador
+          mkdir -p evidencia
+          {
+            echo "main: $(git rev-parse HEAD)"
+            echo "app/ da main: $(git rev-parse HEAD:app)"
+            echo "tag v1-baseline: objeto $(git rev-parse v1-baseline) -> commit $(git rev-parse v1-baseline^{commit})"
+            echo "app/ da tag: $(git rev-parse v1-baseline:app)"
+            echo "compose.yaml: $(git rev-parse HEAD:compose.yaml); otel/: $(git rev-parse HEAD:otel)"
+            echo "evals/suite.py: $(git rev-parse HEAD:evals/suite.py); evals/gate.py: $(git rev-parse HEAD:evals/gate.py)"
+            echo "baseline sha256: $(sha256sum evals/baselines/v1-baseline.json | cut -d' ' -f1)"
+            echo "baseline sha256 na tag: $(git show v1-baseline:evals/baselines/v1-baseline.json | sha256sum | cut -d' ' -f1)"
+          } | tee evidencia/identidade.txt
+
+      - name: Passos 1 a 7 (inclui production -> development -> production)
+        run: bash "$RUNNER_TEMP/validacao/roteiro.sh" passos-1-7 2>&1 | tee evidencia/passos-1-7.log
+
+      - name: Passo 8 (gate na main, só app/ da v1-baseline, app parado)
+        run: bash "$RUNNER_TEMP/validacao/roteiro.sh" passo-8 2>&1 | tee evidencia/passo-8.log
+
+      - name: Logs do compose
+        if: always()
+        run: docker compose logs --no-color > evidencia/compose.log 2>&1 || true
+
+      - name: Sanitização (nenhum CPF ou salário nos arquivos publicados)
+        id: sanitizar
+        if: always()
+        run: |
+          mkdir -p evals/reports
+          python3 "$RUNNER_TEMP/validacao/evidencia.py" sanitizar evidencia evals/reports
+
+      - name: Evidências
+        if: always() && steps.sanitizar.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: roteiro-evidencias
+          path: |
+            evidencia/
+            evals/reports/
+          retention-days: 90
