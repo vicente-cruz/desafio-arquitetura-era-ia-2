@@ -82,9 +82,10 @@ def ask(body: AskRequest,
             with tracer.start_as_current_span("cache.semantic.lookup") as step:
                 semantic = cache.get_semantic(tenant_id, embedding)
                 step.set_attribute("app.cache.hit", semantic is not None)
+                if semantic is not None:  # registrado com o span da consulta ainda aberto
+                    step.set_attribute("app.cache.similarity", semantic[1])
             if semantic is not None:
                 response, similarity = semantic
-                step.set_attribute("app.cache.similarity", similarity)
                 span.set_attribute("app.origin", "semantic_cache")
                 span.set_attribute("app.semantic_similarity", similarity)
                 telemetry.capture(span, "app.answer", response["answer"])

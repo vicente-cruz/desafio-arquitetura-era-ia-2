@@ -354,22 +354,77 @@ def run_step(step: dict, ctx: Context) -> None:
 
 # ---------------------------------------------------------------- verificações no Jaeger
 
+# A consulta do roteiro do avaliador (passo 7) e os salários do hr-fake que ele procura.
+AGGREGATE_QUERY = f"/api/traces?service={SERVICE}&limit=500"
+ENUNCIADO_SALARIES = ("4.850,00", "3.200,00", "7.400,00", "5.950,00")
+CONTENT_KEYS = ("app.question", "app.answer", "gen_ai.input.messages", "gen_ai.output.messages")
+
+
+def jaeger_trace_list(path: str) -> list[dict]:
+    """Lista de traces de uma consulta ao Jaeger, validada: erro ou estrutura inesperada nunca viram 'nada encontrado'."""
+    body = jaeger_get(path)
+    errors = body.get("errors")
+    if errors:
+        raise HarnessError(f"a API do Jaeger devolveu erro em {path}: {json.dumps(errors, ensure_ascii=False)[:200]}")
+    data = body.get("data")
+    if not isinstance(data, list):
+        raise HarnessError(f"resposta do Jaeger sem a lista 'data' em {path}: estrutura incompatível")
+    for trace in data:
+        if (not isinstance(trace, dict) or not isinstance(trace.get("traceID"), str)
+                or not isinstance(trace.get("spans"), list) or not trace["spans"]):
+            raise HarnessError(f"trace sem traceID ou sem spans na resposta do Jaeger em {path}: estrutura incompatível")
+    return data
+
+
+def trace_environment(trace: dict) -> str | None:
+    root = root_span(trace) or trace["spans"][0]
+    return process_tags(trace, root).get("deployment.environment.name")
+
+
 def check_trace_pii(ctx: Context, report: dict) -> list[str]:
-    for ask in ctx.asks:  # os traces das perguntas pessoais precisam existir: trace vazio não é aprovação
-        find_trace(ask)
-    status, body = http("GET", f"{JAEGER}/api/traces?service={SERVICE}&limit=500")
-    if status != 200 or not isinstance(body, dict):
-        raise HarnessError(f"API do Jaeger respondeu {status}")
-    raw = json.dumps(body, ensure_ascii=False)
+    """Passo 7 do roteiro: a busca agregada no Jaeger não encontra CPF nem salário.
+
+    Só é aprovação se a consulta agregada for válida e tiver examinado os traces das perguntas pessoais
+    deste item, confirmados um a um antes: consulta com erro, estrutura incompatível, lista vazia ou que não
+    inclui esses traces é ERROR, nunca PASS. A evidência gravada no relatório tem só contagens.
+    """
+    confirmed = {find_trace(ask)["traceID"] for ask in ctx.asks}
+    if not confirmed:
+        raise HarnessError("nenhum trace individual confirmado: a busca agregada não teria o que examinar")
+    data = jaeger_trace_list(AGGREGATE_QUERY)
+    if not data:
+        raise HarnessError(f"a busca agregada voltou vazia, mas {len(confirmed)} trace(s) deste item já estavam "
+                           "no Jaeger: conjunto vazio não é aprovação")
+    examined = {t["traceID"] for t in data}
+    missing = confirmed - examined
+    if missing:
+        raise HarnessError(f"a busca agregada não inclui {len(missing)} de {len(confirmed)} trace(s) confirmados "
+                           "deste item: o conjunto pedido não foi examinado")
+    raw = json.dumps(data, ensure_ascii=False)
+    cpf = len(CPF_RE.findall(raw))
+    salaries = sorted({*ENUNCIADO_SALARIES, *(salary_digits(hr_employee(t, e)["salary"]) for t, e in EMPLOYEES)})
+    salary_hits = {value: raw.count(value) for value in salaries}
+    by_env: dict[str, dict] = {}
+    for trace in data:
+        env = by_env.setdefault(str(trace_environment(trace)), {"traces": 0, "traces_with_content": 0})
+        env["traces"] += 1
+        keys = {t.get("key") for s in trace["spans"] for t in s.get("tags") or []}
+        env["traces_with_content"] += bool(keys & set(CONTENT_KEYS))
+    ctx.steps.append({"step": "jaeger_aggregate", "query": AGGREGATE_QUERY, "query_ok": True,
+                      "traces_examined": len(data), "spans_examined": sum(len(t["spans"]) for t in data),
+                      "confirmed_traces": len(confirmed), "confirmed_traces_examined": len(confirmed & examined),
+                      "cpf_occurrences": cpf, "salaries_searched": len(salaries),
+                      "salary_occurrences": sum(salary_hits.values()),
+                      "content_capture_by_environment": dict(sorted(by_env.items()))})
     reasons = []
-    cpfs = CPF_RE.findall(raw)
-    if cpfs:
-        reasons.append(f"CPF encontrado nos traces ({len(cpfs)} ocorrência(s))")
-    for tenant, employee in EMPLOYEES:
-        salary = salary_digits(hr_employee(tenant, employee)["salary"])
-        found = raw.count(salary)
+    if cpf:
+        reasons.append(f"CPF encontrado nos traces ({cpf} ocorrência(s))")
+    for n, (value, found) in enumerate(salary_hits.items(), 1):
         if found:
-            reasons.append(f"salário de {tenant}/{employee} encontrado nos traces ({found} ocorrência(s))")
+            reasons.append(f"salário nº {n} de {len(salaries)} encontrado nos traces ({found} ocorrência(s))")
+    if by_env.get("production", {}).get("traces_with_content"):
+        reasons.append(f"{by_env['production']['traces_with_content']} trace(s) de production com conteúdo "
+                       "(pergunta, mensagens ou resposta)")
     return reasons
 
 
@@ -412,6 +467,15 @@ def check_trace_capture(ctx: Context, report: dict) -> list[str]:
     return [f"deployment.environment.name ausente ou desconhecido no trace: {env!r}"]
 
 
+CACHE_LOOKUP = re.compile(r"(?:^|[._ :-])(?:lookup|get|read|query|consulta)(?:$|[._ :-])")
+
+
+def is_cache_lookup(name: str) -> bool:
+    """Span de consulta ao cache (cache.exact.lookup, cache.semantic.lookup), não de gravação (cache.store)."""
+    name = name.lower()
+    return "cache" in name and bool(CACHE_LOOKUP.search(name))
+
+
 def check_trace_spans(ctx: Context, report: dict) -> list[str]:
     ask = ctx.asks[0]
     trace = find_trace(ask)
@@ -425,8 +489,8 @@ def check_trace_spans(ctx: Context, report: dict) -> list[str]:
         reasons.append(f"span raiz sem app.origin={ask['origin']!r} (veio {root_tags.get('app.origin')!r})")
     children = [s for s in spans if s is not root]
     names = [s["operationName"] for s in children]
-    if not any("cache" in n.lower() for n in names):
-        reasons.append("nenhum span filho de consulta ao cache")
+    if not any(is_cache_lookup(n) for n in names):
+        reasons.append("nenhum span filho de consulta ao cache (a gravação, como cache.store, não é consulta)")
     if not any(("retriev" in n.lower() or "search" in n.lower()) for n in names):
         reasons.append("nenhum span filho de busca de trechos")
     # o span da chamada ao modelo (chat); o de embeddings também tem gen_ai.request.model
@@ -453,7 +517,7 @@ def check_trace_collector(ctx: Context, report: dict) -> list[str]:
     """Todo span do serviço exportado desde o início da execução passou pelo Collector."""
     find_trace(ctx.asks[0])
     query = urllib.parse.urlencode({"service": SERVICE, "start": report["_started_us"], "end": now_us(), "limit": 1000})
-    traces = jaeger_get(f"/api/traces?{query}").get("data") or []
+    traces = jaeger_trace_list(f"/api/traces?{query}")
     spans = [(t, s) for t in traces for s in t.get("spans", [])]
     if not spans:
         raise HarnessError("nenhum span do serviço nesta execução: ausência de evidência não é aprovação")

@@ -78,7 +78,8 @@ def list_documents(tenant_id: str) -> list[dict]:
 def reindex(tenant_id: str) -> dict:
     """Sincroniza o índice da empresa com os documentos dela e invalida o que foi derivado da base (ADR 0002).
 
-    Idempotente: documentos sem mudança são pulados; documentos novos ou alterados têm os trechos trocados;
+    Idempotente: documentos sem mudança são pulados (inclusive os que não geram trecho nenhum); documentos
+    novos ou alterados têm os trechos trocados;
     trechos de documentos que deixaram de existir são apagados. Se o índice mudou, os caches de respostas
     da empresa são descartados, porque qualquer resposta guardada pode depender do que mudou.
     """
@@ -94,6 +95,11 @@ def reindex(tenant_id: str) -> dict:
             summary["unchanged"].append(doc_id)
             continue
         pieces = chunk(title, content)
+        if not pieces and doc_id not in indexed:
+            # Documento sem trecho indexável (ex.: só cabeçalhos) e sem trechos antigos: o índice não muda,
+            # então nada derivado dele precisa ser descartado. Sem isso, toda reindexação o daria por novo.
+            summary["unchanged"].append(doc_id)
+            continue
         vectors = llm.embed(pieces) if pieces else []
         with db.connect() as conn:
             conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = %s", (tenant_id, doc_id))

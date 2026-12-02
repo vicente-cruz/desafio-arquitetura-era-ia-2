@@ -46,6 +46,7 @@ ADR: [0005 — Telemetria: captura por ambiente e redação no Collector](../adr
 
 ## Itens da suíte
 
-- `inc06-traces-sem-cpf-salario`: depois de perguntas pessoais dos quatro colaboradores, com os traces confirmados no Jaeger, nenhum CPF nem salário do `hr-fake` aparece em `/api/traces?service=vereda-assistant&limit=500`.
+- `inc06-traces-sem-cpf-salario`: depois de perguntas pessoais dos quatro colaboradores, com os traces confirmados no Jaeger, nenhum CPF nem salário do `hr-fake` aparece em `/api/traces?service=vereda-assistant&limit=500`. A busca agregada só aprova se for válida e tiver examinado os traces confirmados; erro, estrutura incompatível ou lista vazia dão `ERROR`. O relatório guarda só contagens (passo `jaeger_aggregate`).
 - `inc06-captura-conforme-ambiente`: em production, nenhum conteúdo; em development, mensagens system e user com a data e a hora atuais, CPF e salário redigidos e o contexto não sensível preservado.
-- `inc06-spans-por-etapa`: spans de cache, busca e modelo, com os atributos GenAI iguais aos de `/admin/calls`.
+- `inc06-spans-por-etapa`: spans de consulta ao cache (a gravação, `cache.store`, não conta), busca e modelo, com os atributos GenAI iguais aos de `/admin/calls`.
+- `obs-collector-no-caminho` (item novo depois da tag): todo span do serviço exportado na execução chegou ao Jaeger pelo `otel-collector` (atributo de recurso `vereda.telemetry.pipeline=otel-collector`), nenhum por exportação direta.

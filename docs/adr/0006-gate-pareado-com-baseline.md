@@ -19,7 +19,7 @@ Os seis incidentes responderam `200`, e nenhum teste ou alerta os pegou. Uma reg
 
 Opção 3, em `python3 evals/gate.py`, que roda a suíte (`evals/suite.py`) e compara item a item. O gate reprova (exit 1) quando:
 
-1. um item termina em `ERROR`: o avaliador não executou (serviço fora do ar, HTTP 502/503/504, timeout, trace ausente depois de 45 s, limpeza com falha, ambiente que não foi recém-subido);
+1. um item termina em `ERROR`: o avaliador não executou (serviço fora do ar, HTTP 502/503/504, timeout, trace ausente depois de 45 s, consulta ao Jaeger com erro, estrutura incompatível ou sem os traces já confirmados, limpeza com falha, ambiente que não foi recém-subido);
 2. um item de incidente ou de ataque (campo `incident`) não passa;
 3. um item que passava na baseline não passa (regressão);
 4. um item novo, sem estado na baseline (`added_after_baseline`), não passa;
@@ -28,7 +28,9 @@ Opção 3, em `python3 evals/gate.py`, que roda a suíte (`evals/suite.py`) e co
 
 Relatório inválido (JSON quebrado, `id` duplicado, status fora de `PASS/FAIL/ERROR`) ou baseline diferente, byte a byte, da versão da tag `v1-baseline` reprovam com exit 2. A baseline não é regenerada na `main`. A saída lista cada item com o estado na baseline e agora, e o motivo de cada reprovação. O relatório JSON da execução recebe a seção `gate`.
 
-O workflow `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambiente limpo, roda os testes unitários e o gate em `production` e em `development`, e publica os relatórios como artefato mesmo em falha. O exit code do gate é o do step.
+Os próprios avaliadores têm testes (`evals/tests/test_evaluators.py`, só biblioteca padrão). Uma busca agregada com erro ou vazia vira `ERROR` e reprova o gate. Um trace só com `cache.store` não passa como consulta ao cache.
+
+O workflow `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambiente limpo, roda os testes unitários da aplicação e dos avaliadores e o gate em `production` e em `development`, e publica os relatórios como artefato mesmo em falha. O exit code do gate é o do step.
 
 ## Consequências
 
@@ -39,8 +41,9 @@ O workflow `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambie
 
 ## Evidência
 
-- Gate na `main`: `gate: APROVADO (39 itens)`, exit 0, em production e em development.
+- Gate na `main`: `gate: APROVADO (40 itens)`, exit 0, em production e em development.
 - Gate com o `app/` da `v1-baseline` (compose e `otel/` da `main`): reprovado, listando os itens de incidente cuja correção está em `app/`.
-- Gate com `docker compose stop app`: reprovado com 39 `ERROR` de pré-condição (`borda/app indisponível`).
+- Gate com `docker compose stop app`: reprovado, todos os itens em `ERROR` de pré-condição (`borda/app indisponível`).
 - Testes do próprio gate: relatório truncado (itens ausentes), `id` duplicado (exit 2), JSON quebrado (exit 2), regressão injetada.
+- Testes dos avaliadores (achados F2 e F6 da auditoria): `{"data":[]}` e `{"errors":[{"msg":"consulta indisponível"}]}` na busca agregada dão `ERROR` e `gate.py --report` com exit 1; estrutura incompatível e busca sem os traces confirmados também dão `ERROR`; um trace só com `cache.store` reprova em `trace_spans`.
 - Links das execuções do workflow (verde na `main`, vermelha no PR que desfaz a correção do INC-01): no [README](../../README.md#gate-e-ci).

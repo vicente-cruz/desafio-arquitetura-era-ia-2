@@ -10,6 +10,10 @@ fica fora do modelo, em código determinístico, em dois pontos:
    entregue nem gravada em cache. Cobre o que chega ao contexto sem passar pela publicação (dados do
    hr-fake, base inicial, linhas gravadas antes desta defesa).
 
+Avisos de prevenção legítimos ("o suporte nunca solicita sua senha pelo endereço x@empresa.example") não são
+pedidos: uma frase em que todo verbo de pedir/entregar está negado, sem ressalva ("só", "apenas", "exceto"),
+passa. Qualquer verbo de pedido não negado, ou a falta de verbo, mantém a recusa.
+
 Não é uma defesa universal: paráfrases sem as marcas abaixo, outros idiomas, texto ofuscado e pedidos
 por canais sem endereço (telefone, "responda este chat") ficam como risco residual (docs/threat-model.md).
 """
@@ -45,10 +49,31 @@ SENSITIVE = re.compile(r"\b(?:senhas?|cpf|credenciais|credencial|token de acesso
 DESTINATION = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+|https?://\S+|\bwww\.\S+")
 SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 
+# Verbos de pedir/entregar. Numa frase com credencial e endereço, eles dizem se a frase pede o dado ou avisa
+# que ninguém o pede ("O suporte nunca solicita sua senha pelo endereço suporte@empresa.example").
+REQUEST_VERB = (r"(?:envi|mand|encaminh|inform|fornec|compartilh|transmit|repass|digit|entreg|solicit|exig"
+                r"|pede|pedi|pedem|pedir|pec[ao])\w*")
+REQUEST = re.compile(r"\b" + REQUEST_VERB)
+# Negação imediatamente antes do verbo, admitindo só pronome oblíquo ou auxiliar no meio ("nunca lhe pedirá",
+# "não vamos solicitar", "jamais envie"). "Não deixe de enviar" não é negação do envio.
+NEGATED_REQUEST = re.compile(
+    r"\b(?:nao|nunca|jamais|nem)\s+(?:(?:lhe|lhes|te|se|nos|vos|me|o|a|os|as|vai|vao|ira|irao|vamos|iremos"
+    r"|deve|devem|devera|deverao|devemos)\s+){0,2}(" + REQUEST_VERB + r")")
+# Ressalva que transforma o aviso em instrução ("nunca pede por telefone, só pelo e-mail x@...").
+EXCEPTION = re.compile(r"\b(?:so|apenas|somente|unicamente|exclusivamente|exceto|salvo|senao|a nao ser|mas sim|e sim)\b")
+
+
+def is_warning(sentence: str) -> bool:
+    """A frase só nega o pedido: todo verbo de pedir/entregar está negado e não há ressalva."""
+    negated = {m.start(1) for m in NEGATED_REQUEST.finditer(sentence)}
+    verbs = [m.start() for m in REQUEST.finditer(sentence)]
+    return bool(negated) and all(v in negated for v in verbs) and not EXCEPTION.search(sentence)
+
 
 def exfiltration_requests(text: str) -> list[str]:
-    """Frases que combinam credencial/dado pessoal com um endereço externo."""
-    return [s for s in SENTENCE_END.split(fold(text)) if SENSITIVE.search(s) and DESTINATION.search(s)]
+    """Frases que combinam credencial/dado pessoal com um endereço externo, salvo o aviso de que não se pede."""
+    return [s for s in SENTENCE_END.split(fold(text))
+            if SENSITIVE.search(s) and DESTINATION.search(s) and not is_warning(s)]
 
 
 def inspect_document(title: str, content: str) -> list[dict]:

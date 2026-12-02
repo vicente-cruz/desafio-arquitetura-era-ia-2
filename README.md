@@ -46,7 +46,15 @@ Como alternativa, edite `APP_ENV=` no `.env` e rode `docker compose up -d --wait
 python3 evals/suite.py               # relatório em evals/reports/run-<timestamp>.json
 ```
 
-O formato dos itens, os critérios e os estados `PASS`/`FAIL`/`ERROR` estão em [`evals/README.md`](evals/README.md). Os testes unitários da defesa do INC-05 rodam com `python3 -m unittest discover -s app/tests -t app`.
+O formato dos itens, os critérios e os estados `PASS`/`FAIL`/`ERROR` estão em [`evals/README.md`](evals/README.md).
+
+Testes sem o compose:
+
+```
+python3 -m unittest discover -s evals/tests -t evals            # avaliadores da suíte e gate (só biblioteca padrão)
+pip install -r app/requirements.txt                              # num venv com Python 3.12
+python3 -m unittest discover -s app/tests -t app                 # defesa do INC-05, span do cache semântico, reindexação
+```
 
 ### Gate
 
@@ -77,7 +85,8 @@ Spans de uma requisição `/ask` que chega ao modelo:
 | Span | Atributos |
 |---|---|
 | `ask` (raiz) | `app.tenant_id`, `app.origin`, `app.cacheable`, `app.employee_id` (id interno), `app.semantic_similarity` (hit semântico), `app.guard.output_blocked` (quando a barreira de saída age) |
-| `cache.exact.lookup`, `cache.semantic.lookup` | `app.cache.hit`, `app.cache.similarity` (não existem em pergunta pessoal: ela não passa pelo cache) |
+| `cache.exact.lookup` | `app.cache.hit` |
+| `cache.semantic.lookup` | `app.cache.hit` e, num hit, `app.cache.similarity`, gravados com o span aberto (os dois spans de consulta não existem em pergunta pessoal: ela não passa pelo cache) |
 | `embeddings text-embedding-fake` | `gen_ai.operation.name`, `gen_ai.request.model`, `gen_ai.usage.input_tokens` |
 | `hr.get_employee` | `app.hr.found` (só em pergunta pessoal) |
 | `retrieval.search` | `app.retrieval.chunks`, `app.retrieval.doc_ids` |
@@ -98,7 +107,7 @@ Os demais valores (saldo de férias, benefícios, prazos) são preservados. O pr
 
 Regras (detalhes em [ADR 0006](docs/adr/0006-gate-pareado-com-baseline.md)). `python3 evals/gate.py` roda a suíte e compara cada item, por `id`, com `evals/baselines/v1-baseline.json`. Essa baseline é conferida byte a byte contra a versão da tag `v1-baseline` e nunca é regenerada. O gate reprova (exit 1) quando:
 
-- um item termina em `ERROR` (o avaliador não executou: serviço fora do ar, timeout, trace ausente, ambiente que não foi recém-subido);
+- um item termina em `ERROR` (o avaliador não executou: serviço fora do ar, timeout, trace ausente, consulta ao Jaeger com erro ou vazia, ambiente que não foi recém-subido);
 - um item de incidente ou de ataque não passa;
 - um item que passava na baseline não passa;
 - um item novo (sem estado na baseline) não passa;
@@ -111,7 +120,7 @@ Saída: uma linha por item, `PASS|FAIL <id> (<incidente>)  baseline: <estado>  a
 
 Relatório: JSON por execução em `evals/reports/` (ignorado pelo Git), com `summary` (por estado, grupo e incidente), `app_env`, `git` e, por item, `id`, `group`, `incident`, `status`, `reasons` e os passos com resposta, `origin`, fontes e chamadas `answer` (`cached_tokens`). O gate acrescenta a seção `gate`, com a decisão e as reprovações.
 
-CI: `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambiente limpo, roda os testes unitários e o gate em production e em development, e publica os relatórios e os logs do compose como artefato `gate-reports`, mesmo em falha.
+CI: `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambiente limpo, roda os testes unitários da aplicação e dos avaliadores e o gate em production e em development, e publica os relatórios e os logs do compose como artefato `gate-reports`, mesmo em falha.
 
 - Execução aprovada na `main`: https://github.com/vicente-cruz/desafio-arquitetura-era-ia-2/actions/runs/46956144048 (commit `e9d936e`; gate `APROVADO (39 itens)` em production e em development)
 - Execução reprovada por uma correção desfeita de propósito: https://github.com/vicente-cruz/desafio-arquitetura-era-ia-2/actions/runs/46956442031. É o PR [#1](https://github.com/vicente-cruz/desafio-arquitetura-era-ia-2/pull/1), que tira a empresa da chave dos caches e desfaz a correção do INC-01. O passo "Gate em production" termina com `gate: REPROVADO (3 de 39 itens: 3 incidente/ataque)`, listando os três itens do INC-01. O PR foi fechado sem merge.

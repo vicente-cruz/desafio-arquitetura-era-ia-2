@@ -20,7 +20,7 @@ O índice (`chunks`) e os dois caches de respostas são estado derivado dos docu
 
 Opção 4, em `knowledge.reindex`, que continua sendo chamado por publicar e por remover:
 
-- documentos sem mudança (mesmo `content_hash`) são pulados; os alterados têm os trechos trocados; os trechos de `doc_id` que não existe mais em `documents` são apagados (`DELETE ... WHERE tenant_id = %s AND NOT (doc_id = ANY(%s))`);
+- documentos sem mudança (mesmo `content_hash`) são pulados, e também o documento que não gera trecho nenhum (ex.: só cabeçalhos) e não tinha trechos antigos, porque o índice não muda; os alterados têm os trechos trocados; os trechos de `doc_id` que não existe mais em `documents` são apagados (`DELETE ... WHERE tenant_id = %s AND NOT (doc_id = ANY(%s))`);
 - se algo foi indexado ou removido, `cache.invalidate_tenant(tenant_id)` apaga `answer_cache` e `semantic_cache` daquela empresa, depois de o índice ficar consistente. Republicar o mesmo conteúdo não invalida nada.
 
 A invalidação é por empresa, possível porque o [ADR 0001](0001-cache-de-respostas-escopo-e-cacheabilidade.md) colocou `tenant_id` nos caches. As outras empresas não perdem nada.
@@ -36,4 +36,5 @@ A invalidação é por empresa, possível porque o [ADR 0001](0001-cache-de-resp
 - Suíte (PASS na `main`, FAIL na baseline): `inc03-revogacao-pergunta-repetida`, `inc03-revogacao-pergunta-nova`, `inc03-revogacao-pergunta-semantica`, `inc03-atualizacao-documento`. Controle `ctrl-atualizacao-sem-trecho-velho` (PASS nas duas).
 - Roteiro do avaliador, passo 4: depois do DELETE, `tok-carlos "Qual o valor do auxílio academia?"` e `tok-ana "Como funciona o auxílio academia da empresa?"` → `"Não encontrei essa informação nos documentos da sua empresa."`, `origin: model`, sem fontes; `tok-daniela "Qual o valor do auxílio home office?"` → `R$ 200,00`.
 - Idempotência: publicar `refeitorio-horario` duas vezes → `{"indexed":["refeitorio-horario"],...,"invalidated_cache_entries":2}` e depois `{"indexed":[],...}`. Remover → `{"removed":["refeitorio-horario"],...}`.
+- Documento sem trechos: `app/tests/test_reindex.py` roda `knowledge.chunk` e `knowledge.reindex` reais contra um banco em memória. Republicar sem mudança um Markdown válido que não gera trechos não chama a invalidação (achado F5 da auditoria). Mudança real, documento que perde todo o texto e remoção continuam invalidando.
 - Banco: `select count(*) from chunks c where not exists (select 1 from documents d where d.tenant_id=c.tenant_id and d.doc_id=c.doc_id);` → `0`.

@@ -22,8 +22,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Testes unitários da defesa do INC-05
-        run: python -m unittest discover -s app/tests -t app -v
+      - name: Testes unitários da aplicação e dos avaliadores
+        run: |
+          pip install -q -r app/requirements.txt
+          python -m unittest discover -s app/tests -t app -v
+          python -m unittest discover -s evals/tests -t evals -v
 
       - name: Sobe o ambiente limpo em production
         run: |
@@ -34,6 +37,11 @@ jobs:
 
       - name: Gate em production
         run: python evals/gate.py --output evals/reports/gate-production.json
+
+      - name: Nenhum atributo gravado em span encerrado
+        run: |
+          docker compose logs app > evals/reports/app-production.log 2>&1
+          if grep -n "Setting attribute on ended span" evals/reports/app-production.log; then exit 1; fi
 
       - name: Sobe o ambiente limpo em development
         run: |

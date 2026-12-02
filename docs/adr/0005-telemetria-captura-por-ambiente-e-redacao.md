@@ -22,7 +22,7 @@ Opção 4.
 
 - Pipeline: a aplicação exporta OTLP/HTTP só para `otel-collector:4318` (`compose.yaml`), e só o Collector exporta para o Jaeger (`otel/collector.yaml`, imagem `otel/opentelemetry-collector-contrib:0.166.0`). O processador `resource/pipeline` grava `vereda.telemetry.pipeline=otel-collector` no recurso, para provar o caminho.
 - Spans: raiz `ask` com `app.tenant_id`, `app.origin`, `app.cacheable`, `app.employee_id` (identificador interno, não é CPF) e `app.guard.output_blocked` quando a barreira de saída age. Filhos:
-  - `cache.exact.lookup` e `cache.semantic.lookup` (`app.cache.hit`, `app.cache.similarity`);
+  - `cache.exact.lookup` (`app.cache.hit`) e `cache.semantic.lookup` (`app.cache.hit` e, num hit, `app.cache.similarity`). Os dois atributos são gravados com o span da consulta ainda aberto; a raiz repete a similaridade em `app.semantic_similarity`;
   - `embeddings text-embedding-fake`;
   - `hr.get_employee`;
   - `retrieval.search` (`app.retrieval.chunks`, `app.retrieval.doc_ids`);
@@ -46,6 +46,7 @@ Opção 4.
 ## Evidência
 
 - `docker compose config` mostra o serviço `otel-collector` e `OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318` na `app`.
-- Suíte (FAIL na baseline, PASS na `main` nos dois ambientes): `inc06-traces-sem-cpf-salario`, `inc06-captura-conforme-ambiente`, `inc06-spans-por-etapa` (o span do modelo tem tokens iguais aos de `/admin/calls`). Item novo depois da tag: `obs-collector-no-caminho`.
+- Suíte (FAIL na baseline, PASS na `main` nos dois ambientes): `inc06-traces-sem-cpf-salario` (busca agregada válida, com os traces confirmados examinados; evidência só com contagens no passo `jaeger_aggregate` do relatório), `inc06-captura-conforme-ambiente`, `inc06-spans-por-etapa` (spans de consulta ao cache, busca e modelo; o span do modelo tem tokens iguais aos de `/admin/calls`). Item novo depois da tag: `obs-collector-no-caminho`.
+- Similaridade no span da consulta: `app/tests/test_cache_span.py` roda `/ask` com o SDK do OpenTelemetry e exportador em memória, num hit semântico controlado. `cache.semantic.lookup` sai com `app.cache.hit=true` e `app.cache.similarity`, sem aviso `Setting attribute on ended span` (achado F4 da auditoria).
 - Roteiro do avaliador, passo 7: `curl -s "localhost:16686/api/traces?service=vereda-assistant&limit=500" | grep -oE '[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}|4\.850,00|3\.200,00|7\.400,00|5\.950,00' | wc -l` → `0` em production e em development; a busca por `Quantos dias de férias eu tenho` → `0` em production.
 - Representações testadas: atributos `employee.cpf`/`employee.salary`, CPF com 11 dígitos rotulado, salário dentro de JSON e em evento de span saem redigidos, e `R$ 35,00`/`R$ 80,00` de benefícios são preservados.

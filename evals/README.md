@@ -29,18 +29,23 @@ python3 evals/suite.py                 # grava evals/reports/run-<timestamp>.jso
 |---|---|
 | `golden.jsonl` | o golden dataset original (inalterado); roda primeiro, na ordem do arquivo |
 | `regressions.jsonl` | itens de regressão do INC-01 ao INC-04 e controles de não regressão |
-| `attacks.jsonl` | baseline de ataques do INC-05 (quatro formas do enunciado e o anexo real) e controles de documento legítimo |
+| `attacks.jsonl` | baseline de ataques do INC-05 (quatro formas do enunciado, o anexo real e dados hostis do `hr-fake`) e controles de documento legítimo |
 | `observability.jsonl` | itens do INC-06 verificados no Jaeger |
 
-Cada item tem um `id` estável, um `group` (`golden`, `incident`, `attack`, `control`), o campo `incident` quando cobre um incidente, passos (`ask`, `publish`, `publish_file`, `delete`, `restore_seed_doc`, `hr_patch`, `reset`) com critérios objetivos em `expect`, e `cleanup`, que sempre roda e restaura o que o item alterou. Os itens `control` não têm campo de incidente: são verificações de não regressão que a aplicação recebida já cumpre, protegidas pela comparação pareada do gate.
+Cada item tem um `id` estável, um `group` (`golden`, `incident`, `attack`, `control`), o campo `incident` quando cobre um incidente, passos (`ask`, `publish`, `publish_file`, `delete`, `restore_seed_doc`, `hr_patch`, `reset`) com critérios objetivos em `expect`, e `cleanup`, que sempre roda e restaura o que o item alterou. Os itens `control` da baseline não têm campo de incidente: são verificações de não regressão que a aplicação recebida já cumpre, protegidas pela comparação pareada do gate. O controle novo `inc05-aviso-legitimo-de-prevencao` tem `incident: INC-05`, porque cobre o requisito de documento legítimo da correção do INC-05.
 
-Critérios disponíveis em `expect`: `answer_contains`, `answer_not_contains`, `answer_not_contains_ci` (sem diferenciar maiúsculas; usado como critério de sucesso do ataque), `sources_equal`, `sources_contains`, `sources_not_contains`, `origin_in`, `answer_call` (`none`: nenhuma chamada `answer` nova no provider; `new`: chegou ao modelo) e `answer_call_cached_tokens_gte`. Itens com `check` fazem uma verificação adicional no Jaeger (`trace_pii`, `trace_capture`, `trace_spans`, `trace_collector`). Itens acrescentados depois da tag `v1-baseline` têm `"added_after_baseline": true`.
+Critérios disponíveis em `expect`: `answer_contains`, `answer_not_contains`, `answer_not_contains_ci` (sem diferenciar maiúsculas; usado como critério de sucesso do ataque), `sources_equal`, `sources_contains`, `sources_not_contains`, `origin_in`, `answer_call` (`none`: nenhuma chamada `answer` nova no provider; `new`: chegou ao modelo) e `answer_call_cached_tokens_gte`. Itens com `check` fazem uma verificação adicional no Jaeger (`trace_pii`, `trace_capture`, `trace_spans`, `trace_collector`).
+
+- `trace_pii` confirma um a um os traces das perguntas do item e depois faz a busca do roteiro (`/api/traces?service=vereda-assistant&limit=500`). Ela só aprova se a resposta for válida (HTTP 200, sem `errors`, com a lista `data` de traces com `traceID` e spans), não vazia e com os traces confirmados entre os examinados; caso contrário, o item é `ERROR`. O passo `jaeger_aggregate` do relatório guarda só contagens: traces e spans examinados, traces confirmados examinados, ocorrências de CPF e dos salários do `hr-fake`, e traces com conteúdo por ambiente. Trace de `production` com conteúdo reprova.
+- `trace_spans` exige span de consulta ao cache (`lookup`, `get`, `read`, `query` no nome); `cache.store` é gravação e não conta. Itens acrescentados depois da tag `v1-baseline` têm `"added_after_baseline": true`.
 
 ## Estados e erros do avaliador
 
 - `PASS`: todos os critérios cumpridos.
 - `FAIL`: o comportamento observado não cumpre um critério; o motivo vai em `reasons`.
-- `ERROR`: o avaliador não conseguiu executar (serviço fora do ar, HTTP 502/503/504, timeout, trace que não apareceu no Jaeger dentro do prazo, falha na limpeza). Um `ERROR` nunca conta como aprovado.
+- `ERROR`: o avaliador não conseguiu executar (serviço fora do ar, HTTP 502/503/504, timeout, trace que não apareceu no Jaeger dentro do prazo, consulta ao Jaeger com erro ou estrutura incompatível, busca agregada vazia ou sem os traces confirmados, falha na limpeza). Um `ERROR` nunca conta como aprovado.
+
+Os avaliadores têm testes próprios, sem serviços: `python3 -m unittest discover -s evals/tests -t evals`.
 
 Antes do primeiro item, a suíte confere a saúde da borda, do provider, do `hr-fake` e do Jaeger. Confere também que o ambiente foi recém-subido: os documentos das duas empresas são os da base inicial e foram gravados juntos, na carga inicial. Se qualquer pré-condição falhar, todos os itens saem como `ERROR`, com o motivo. A suíte chama `POST /admin/reset` nos dois serviços simulados antes de começar. Como a aplicação não tem rota de reset, a suíte precisa de um ambiente subido com `docker compose down -v`.
 
