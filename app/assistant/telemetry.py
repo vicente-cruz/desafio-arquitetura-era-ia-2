@@ -1,4 +1,12 @@
-"""Traces da aplicação, exportados por OTLP/HTTP."""
+"""Traces da aplicação, exportados por OTLP/HTTP para o OpenTelemetry Collector (ADR 0005).
+
+Política de captura de conteúdo, decidida só por APP_ENV:
+- development: as mensagens enviadas ao modelo (system e user), a resposta e a pergunta vão para o trace,
+  para o suporte investigar. CPF e salário são redigidos no Collector antes de chegar ao Jaeger.
+- qualquer outro valor (production é o padrão): nenhum conteúdo vai para o trace.
+"""
+
+import json
 
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -7,6 +15,8 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 from . import config
+
+CAPTURE_CONTENT = config.APP_ENV == "development"
 
 
 def setup() -> None:
@@ -19,3 +29,15 @@ def setup() -> None:
 
 
 tracer = trace.get_tracer("assistant")
+
+
+def capture(span, key: str, value) -> None:
+    """Grava conteúdo no span somente em development."""
+    if CAPTURE_CONTENT:
+        span.set_attribute(key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+
+
+def capture_messages(span, messages: list[dict]) -> None:
+    """gen_ai.input.messages no formato das GenAI semantic conventions, somente em development."""
+    capture(span, "gen_ai.input.messages",
+            [{"role": m["role"], "parts": [{"type": "text", "content": m["content"]}]} for m in messages])

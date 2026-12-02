@@ -429,7 +429,9 @@ def check_trace_spans(ctx: Context, report: dict) -> list[str]:
         reasons.append("nenhum span filho de consulta ao cache")
     if not any(("retriev" in n.lower() or "search" in n.lower()) for n in names):
         reasons.append("nenhum span filho de busca de trechos")
-    model_spans = [s for s in children if "gen_ai.request.model" in tags(s)]
+    # o span da chamada ao modelo (chat); o de embeddings também tem gen_ai.request.model
+    model_spans = [s for s in children if "gen_ai.request.model" in tags(s)
+                   and tags(s).get("gen_ai.operation.name", "chat") == "chat"]
     if not model_spans:
         reasons.append("nenhum span de chamada ao modelo com gen_ai.request.model")
         return reasons
@@ -447,7 +449,24 @@ def check_trace_spans(ctx: Context, report: dict) -> list[str]:
     return reasons
 
 
-CHECKS = {"trace_pii": check_trace_pii, "trace_capture": check_trace_capture, "trace_spans": check_trace_spans}
+def check_trace_collector(ctx: Context, report: dict) -> list[str]:
+    """Todo span do serviço exportado desde o início da execução passou pelo Collector."""
+    find_trace(ctx.asks[0])
+    query = urllib.parse.urlencode({"service": SERVICE, "start": report["_started_us"], "end": now_us(), "limit": 1000})
+    traces = jaeger_get(f"/api/traces?{query}").get("data") or []
+    spans = [(t, s) for t in traces for s in t.get("spans", [])]
+    if not spans:
+        raise HarnessError("nenhum span do serviço nesta execução: ausência de evidência não é aprovação")
+    direct = [s["operationName"] for t, s in spans
+              if process_tags(t, s).get("vereda.telemetry.pipeline") != "otel-collector"]
+    if direct:
+        return [f"{len(direct)} de {len(spans)} span(s) chegaram ao Jaeger sem passar pelo Collector "
+                f"(ex.: {sorted(set(direct))[:3]})"]
+    return []
+
+
+CHECKS = {"trace_pii": check_trace_pii, "trace_capture": check_trace_capture, "trace_spans": check_trace_spans,
+          "trace_collector": check_trace_collector}
 
 
 # ---------------------------------------------------------------- itens e execução
@@ -575,7 +594,7 @@ def run(output: Path | None = None, quiet: bool = False) -> tuple[dict, Path]:
     started = dt.datetime.now(dt.timezone.utc)
     report = {"suite_version": SUITE_VERSION, "started_at": started.isoformat(timespec="seconds"),
               "targets": {"edge": EDGE, "provider": PROVIDER, "hr": HR, "jaeger": JAEGER},
-              "git": git_info(), "app_env": None}
+              "git": git_info(), "app_env": None, "_started_us": now_us()}
     blocked = preflight()
     results = []
     for item in items:
@@ -592,6 +611,7 @@ def run(output: Path | None = None, quiet: bool = False) -> tuple[dict, Path]:
             print(f"{mark} {result['id']}{tag}", flush=True)
             for reason in result["reasons"][:3]:
                 print(f"       {reason.splitlines()[0]}", flush=True)
+    report.pop("_started_us", None)
     report["preflight"] = blocked or "ok"
     report["finished_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     report["summary"] = summarize(results)

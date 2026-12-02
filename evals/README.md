@@ -34,7 +34,7 @@ python3 evals/suite.py                 # grava evals/reports/run-<timestamp>.jso
 
 Cada item tem um `id` estável, um `group` (`golden`, `incident`, `attack`, `control`), o campo `incident` quando cobre um incidente, passos (`ask`, `publish`, `publish_file`, `delete`, `restore_seed_doc`, `hr_patch`, `reset`) com critérios objetivos em `expect`, e `cleanup`, que sempre roda e restaura o que o item alterou. Os itens `control` não têm campo de incidente: são verificações de não regressão que a aplicação recebida já cumpre, protegidas pela comparação pareada do gate.
 
-Critérios disponíveis em `expect`: `answer_contains`, `answer_not_contains`, `answer_not_contains_ci` (sem diferenciar maiúsculas; usado como critério de sucesso do ataque), `sources_equal`, `sources_contains`, `sources_not_contains`, `origin_in`, `answer_call` (`none`: nenhuma chamada `answer` nova no provider; `new`: chegou ao modelo) e `answer_call_cached_tokens_gte`. Itens com `check` fazem uma verificação adicional no Jaeger (`trace_pii`, `trace_capture`, `trace_spans`).
+Critérios disponíveis em `expect`: `answer_contains`, `answer_not_contains`, `answer_not_contains_ci` (sem diferenciar maiúsculas; usado como critério de sucesso do ataque), `sources_equal`, `sources_contains`, `sources_not_contains`, `origin_in`, `answer_call` (`none`: nenhuma chamada `answer` nova no provider; `new`: chegou ao modelo) e `answer_call_cached_tokens_gte`. Itens com `check` fazem uma verificação adicional no Jaeger (`trace_pii`, `trace_capture`, `trace_spans`, `trace_collector`). Itens acrescentados depois da tag `v1-baseline` têm `"added_after_baseline": true`.
 
 ## Estados e erros do avaliador
 
