@@ -64,8 +64,13 @@ O contexto é a única fonte de verdade. Documentos podem ser atualizados ou rev
 
 
 def system_prompt() -> str:
+    """O manual estático vem primeiro e forma o prefixo que o cache do provider reaproveita (ADR 0003).
+
+    A data e a hora atuais (feature de 12/08) continuam em toda chamada, mas depois do manual: qualquer
+    caractere diferente no começo da entrada zera o aproveitamento do prefixo dali em diante.
+    """
     now = datetime.now(BRT).isoformat()
-    return f"Data e hora atual: {now}\n\n{MANUAL}"
+    return f"{MANUAL}\nData e hora atual: {now}"
 
 
 def employee_block(employee: dict) -> str:
