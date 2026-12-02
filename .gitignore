@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 .env
+
+# Relatórios de execução da suíte e do gate (os de referência são versionados à parte)
+evals/reports/
