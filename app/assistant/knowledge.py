@@ -4,7 +4,7 @@ import hashlib
 import logging
 from pathlib import Path
 
-from . import config, db, llm
+from . import cache, config, db, llm
 
 log = logging.getLogger("assistant.knowledge")
 
@@ -76,14 +76,19 @@ def list_documents(tenant_id: str) -> list[dict]:
 
 
 def reindex(tenant_id: str) -> dict:
-    """Indexa os documentos novos ou alterados da empresa. Documentos sem mudança são pulados."""
+    """Sincroniza o índice da empresa com os documentos dela e invalida o que foi derivado da base (ADR 0002).
+
+    Idempotente: documentos sem mudança são pulados; documentos novos ou alterados têm os trechos trocados;
+    trechos de documentos que deixaram de existir são apagados. Se o índice mudou, os caches de respostas
+    da empresa são descartados, porque qualquer resposta guardada pode depender do que mudou.
+    """
     with db.connect() as conn:
         documents = conn.execute("SELECT doc_id, title, content, content_hash FROM documents WHERE tenant_id = %s",
                                  (tenant_id,)).fetchall()
         indexed = {r[0]: r[1] for r in conn.execute(
             "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
 
-    summary = {"indexed": [], "unchanged": []}
+    summary = {"indexed": [], "unchanged": [], "removed": []}
     for doc_id, title, content, doc_hash in documents:
         if indexed.get(doc_id) == doc_hash:
             summary["unchanged"].append(doc_id)
@@ -99,7 +104,18 @@ def reindex(tenant_id: str) -> dict:
                     (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector)),
                 )
         summary["indexed"].append(doc_id)
-    log.info("reindex tenant=%s indexed=%s unchanged=%s", tenant_id, summary["indexed"], summary["unchanged"])
+
+    existing = [r[0] for r in documents]
+    with db.connect() as conn:
+        removed = conn.execute(
+            "DELETE FROM chunks WHERE tenant_id = %s AND NOT (doc_id = ANY(%s)) RETURNING doc_id",
+            (tenant_id, existing)).fetchall()
+    summary["removed"] = sorted({r[0] for r in removed})
+
+    if summary["indexed"] or summary["removed"]:
+        summary["invalidated_cache_entries"] = cache.invalidate_tenant(tenant_id)
+    log.info("reindex tenant=%s indexed=%s unchanged=%s removed=%s", tenant_id, summary["indexed"],
+             summary["unchanged"], summary["removed"])
     return summary
 
 
