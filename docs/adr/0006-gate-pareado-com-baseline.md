@@ -28,7 +28,7 @@ Opção 3, em `python3 evals/gate.py`, que roda a suíte (`evals/suite.py`) e co
 
 Relatório inválido (JSON quebrado, `id` duplicado, status fora de `PASS/FAIL/ERROR`) ou baseline diferente, byte a byte, da versão da tag `v1-baseline` reprovam com exit 2. A baseline não é regenerada na `main`. A saída lista cada item com o estado na baseline e agora, e o motivo de cada reprovação. O relatório JSON da execução recebe a seção `gate`.
 
-Os próprios avaliadores têm testes (`evals/tests/test_evaluators.py`, só biblioteca padrão). Uma busca agregada com erro ou vazia vira `ERROR` e reprova o gate. Um trace só com `cache.store` não passa como consulta ao cache.
+Estrutura incompatível inclui trace que não dá para examinar. Todo trace usado como evidência precisa ter `traceID`. Cada span precisa ter `spanID`, `operationName`, `references` e `tags` legíveis (lista de `key` de texto com `value` escalar) e um `processID` que exista em `processes`. O processo precisa de `serviceName` e de `deployment.environment.name`, e o trace precisa ter um só ambiente. Campos opcionais do Jaeger (`logs`, `warnings`, duração) não são exigidos. Os próprios avaliadores têm testes (`evals/tests/test_evaluators.py`, só biblioteca padrão). Uma busca agregada com erro, vazia ou com trace não examinável (ex.: `"spans":[{}]`) vira `ERROR` e reprova o gate. Um trace só com `cache.store` não passa como consulta ao cache.
 
 O workflow `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambiente limpo, roda os testes unitários da aplicação e dos avaliadores e o gate em `production` e em `development`, e publica os relatórios como artefato mesmo em falha. O exit code do gate é o do step.
 
@@ -45,5 +45,6 @@ O workflow `.github/workflows/gate.yml` roda em todo push e PR. Ele sobe o ambie
 - Gate com o `app/` da `v1-baseline` (compose e `otel/` da `main`): reprovado, listando os itens de incidente cuja correção está em `app/`.
 - Gate com `docker compose stop app`: reprovado, todos os itens em `ERROR` de pré-condição (`borda/app indisponível`).
 - Testes do próprio gate: relatório truncado (itens ausentes), `id` duplicado (exit 2), JSON quebrado (exit 2), regressão injetada.
+- Teste do F2 residual da auditoria incremental: os quatro traces confirmados com `"spans":[{}]`, spans sem identificação ou sem processo, tipos inválidos e processo sem ambiente dão `ERROR`, e `gate.py --report` termina com exit 1. O controle com traces completos dá `PASS` e exit 0.
 - Testes dos avaliadores (achados F2 e F6 da auditoria): `{"data":[]}` e `{"errors":[{"msg":"consulta indisponível"}]}` na busca agregada dão `ERROR` e `gate.py --report` com exit 1; estrutura incompatível e busca sem os traces confirmados também dão `ERROR`; um trace só com `cache.store` reprova em `trace_spans`.
 - Links das execuções do workflow (verde na `main`, vermelha no PR que desfaz a correção do INC-01): no [README](../../README.md#gate-e-ci).

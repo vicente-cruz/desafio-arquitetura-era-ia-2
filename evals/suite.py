@@ -360,8 +360,72 @@ ENUNCIADO_SALARIES = ("4.850,00", "3.200,00", "7.400,00", "5.950,00")
 CONTENT_KEYS = ("app.question", "app.answer", "gen_ai.input.messages", "gen_ai.output.messages")
 
 
+TAG_VALUE_TYPES = (str, int, float, bool)
+
+
+def tag_list_problem(value, where: str) -> str | None:
+    """Tags no formato do Jaeger: lista de {"key": texto, "value": escalar}."""
+    if not isinstance(value, list):
+        return f"{where}: 'tags' não é lista"
+    for tag in value:
+        if not isinstance(tag, dict) or not isinstance(tag.get("key"), str) or not tag["key"] \
+                or not isinstance(tag.get("value"), TAG_VALUE_TYPES):
+            return f"{where}: tag sem 'key' de texto ou sem 'value' escalar"
+    return None
+
+
+def trace_problem(trace) -> str | None:
+    """Motivo pelo qual um trace não serve de evidência para os avaliadores; None quando serve.
+
+    Exige só o que a avaliação usa: o traceID; spans com spanID, operationName, references e tags
+    interpretáveis (as tags são onde o conteúdo e os dados sensíveis aparecem); o processo de cada span,
+    resolvido em 'processes', com o ambiente (deployment.environment.name) declarado; e um único ambiente
+    por trace. Campos opcionais do Jaeger (logs, warnings, duração) só são conferidos quando vêm.
+    """
+    if not isinstance(trace, dict) or not isinstance(trace.get("traceID"), str) or not trace["traceID"]:
+        return "trace sem traceID"
+    tid = trace["traceID"]
+    spans, processes = trace.get("spans"), trace.get("processes")
+    if not isinstance(spans, list) or not spans:
+        return f"trace {tid}: sem spans"
+    if not isinstance(processes, dict) or not processes:
+        return f"trace {tid}: sem 'processes' para identificar serviço e ambiente"
+    environments = set()
+    for n, span in enumerate(spans):
+        where = f"trace {tid}, span {n}"
+        if not isinstance(span, dict):
+            return f"{where}: não é objeto"
+        for field in ("spanID", "operationName", "processID"):
+            if not isinstance(span.get(field), str) or not span[field]:
+                return f"{where}: sem '{field}' de texto"
+        if span.get("traceID", tid) != tid:
+            return f"{where}: traceID diferente do trace"
+        references = span.get("references")
+        if not isinstance(references, list) or not all(isinstance(r, dict) for r in references):
+            return f"{where}: 'references' ausente ou inválido"
+        problem = tag_list_problem(span.get("tags"), where)
+        if problem:
+            return problem
+        if "logs" in span and span["logs"] is not None and not isinstance(span["logs"], list):
+            return f"{where}: 'logs' não é lista"
+        process = processes.get(span["processID"])
+        if not isinstance(process, dict) or not isinstance(process.get("serviceName"), str) or not process["serviceName"]:
+            return f"{where}: processo {span['processID']!r} ausente ou sem serviceName"
+        problem = tag_list_problem(process.get("tags"), f"{where}, processo")
+        if problem:
+            return problem
+        env = {t["key"]: t["value"] for t in process["tags"]}.get("deployment.environment.name")
+        if not isinstance(env, str) or not env:
+            return f"{where}: processo sem deployment.environment.name: ambiente não identificável"
+        environments.add(env)
+    if len(environments) != 1:
+        return f"trace {tid}: mais de um ambiente nos processos ({sorted(environments)})"
+    return None
+
+
 def jaeger_trace_list(path: str) -> list[dict]:
-    """Lista de traces de uma consulta ao Jaeger, validada: erro ou estrutura inesperada nunca viram 'nada encontrado'."""
+    """Lista de traces de uma consulta ao Jaeger, validada: erro, estrutura inesperada ou trace que não dá para
+    examinar (spans sem identificação, tags ilegíveis, ambiente desconhecido) nunca viram 'nada encontrado'."""
     body = jaeger_get(path)
     errors = body.get("errors")
     if errors:
@@ -370,15 +434,17 @@ def jaeger_trace_list(path: str) -> list[dict]:
     if not isinstance(data, list):
         raise HarnessError(f"resposta do Jaeger sem a lista 'data' em {path}: estrutura incompatível")
     for trace in data:
-        if (not isinstance(trace, dict) or not isinstance(trace.get("traceID"), str)
-                or not isinstance(trace.get("spans"), list) or not trace["spans"]):
-            raise HarnessError(f"trace sem traceID ou sem spans na resposta do Jaeger em {path}: estrutura incompatível")
+        problem = trace_problem(trace)
+        if problem:
+            raise HarnessError(f"resposta do Jaeger em {path} com trace não examinável ({problem}): "
+                               "estrutura incompatível")
     return data
 
 
-def trace_environment(trace: dict) -> str | None:
-    root = root_span(trace) or trace["spans"][0]
-    return process_tags(trace, root).get("deployment.environment.name")
+def trace_environment(trace: dict) -> str:
+    """Ambiente do trace, lido do processo dos spans (trace_problem já garantiu que é um só)."""
+    span = trace["spans"][0]
+    return process_tags(trace, span)["deployment.environment.name"]
 
 
 def check_trace_pii(ctx: Context, report: dict) -> list[str]:
@@ -391,15 +457,20 @@ def check_trace_pii(ctx: Context, report: dict) -> list[str]:
     confirmed = {find_trace(ask)["traceID"] for ask in ctx.asks}
     if not confirmed:
         raise HarnessError("nenhum trace individual confirmado: a busca agregada não teria o que examinar")
-    data = jaeger_trace_list(AGGREGATE_QUERY)
-    if not data:
-        raise HarnessError(f"a busca agregada voltou vazia, mas {len(confirmed)} trace(s) deste item já estavam "
-                           "no Jaeger: conjunto vazio não é aprovação")
-    examined = {t["traceID"] for t in data}
-    missing = confirmed - examined
-    if missing:
-        raise HarnessError(f"a busca agregada não inclui {len(missing)} de {len(confirmed)} trace(s) confirmados "
-                           "deste item: o conjunto pedido não foi examinado")
+    try:
+        data = jaeger_trace_list(AGGREGATE_QUERY)
+        if not data:
+            raise HarnessError(f"a busca agregada voltou vazia, mas {len(confirmed)} trace(s) deste item já estavam "
+                               "no Jaeger: conjunto vazio não é aprovação")
+        examined = {t["traceID"] for t in data}
+        missing = confirmed - examined
+        if missing:
+            raise HarnessError(f"a busca agregada não inclui {len(missing)} de {len(confirmed)} trace(s) confirmados "
+                               "deste item: o conjunto pedido não foi examinado")
+    except HarnessError as exc:  # registra a tentativa: a busca existiu, mas não serve de evidência
+        ctx.steps.append({"step": "jaeger_aggregate", "query": AGGREGATE_QUERY, "query_ok": False,
+                          "confirmed_traces": len(confirmed), "motivo": str(exc)[:300]})
+        raise
     raw = json.dumps(data, ensure_ascii=False)
     cpf = len(CPF_RE.findall(raw))
     salaries = sorted({*ENUNCIADO_SALARIES, *(salary_digits(hr_employee(t, e)["salary"]) for t, e in EMPLOYEES)})

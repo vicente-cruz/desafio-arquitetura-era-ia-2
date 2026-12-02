@@ -1,5 +1,5 @@
 """Testes dos próprios avaliadores da suíte (F2 e F6 da auditoria), sem serviços: o Jaeger e o hr-fake são
-substituídos por respostas controladas. Só biblioteca padrão.
+substituídos por respostas controladas, incluindo o F2 residual da auditoria incremental. Só biblioteca padrão.
 
     python3 -m unittest discover -s evals/tests -t evals
 """
@@ -115,6 +115,135 @@ class PrivacyEvaluatorTest(unittest.TestCase):
                 self.assertEqual(1, run.returncode, run.stdout + run.stderr)
                 self.assertIn("FAIL inc06-traces-sem-cpf-salario", run.stdout)
                 self.assertIn("agora: ERROR", run.stdout)
+
+
+def gate_exit(result: dict) -> tuple[int, str]:
+    """gate.py --report numa cópia de relatório aprovado em que só o resultado deste item foi trocado."""
+    report = {"items": [{"id": i["id"], "status": "PASS", "reasons": []} for i in suite.load_items()]}
+    report["items"] = [result if i["id"] == result["id"] else i for i in report["items"]]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "report.json"
+        path.write_text(json.dumps(report), encoding="utf-8")
+        run = subprocess.run([sys.executable, str(gate.ROOT / "evals" / "gate.py"), "--report", str(path)],
+                             capture_output=True, text=True, timeout=60)
+    return run.returncode, run.stdout + run.stderr
+
+
+def with_ids(mutate) -> dict:
+    """Busca agregada com os quatro traces confirmados do item, cada um alterado por mutate(trace)."""
+    data = []
+    for n in range(len(PII_ITEM["steps"])):
+        t = personal_trace(n)
+        mutate(t)
+        data.append(t)
+    return {"data": data}
+
+
+class PrivacyStructureTest(unittest.TestCase):
+    """F2 residual: a busca agregada só é evidência se cada trace e span for examinável (auditoria incremental)."""
+
+    run_pii = PrivacyEvaluatorTest.run_pii
+
+    def assert_error(self, body):
+        result, _ = self.run_pii(body)
+        self.assertEqual("ERROR", result["status"], result["reasons"])
+        self.assertIn("estrutura incompatível", result["reasons"][0])
+        attempt = [s for s in result["steps"] if s["step"] == "jaeger_aggregate"]
+        self.assertEqual([False], [s["query_ok"] for s in attempt])  # tentativa registrada, sem contagens
+        self.assertNotIn("traces_examined", attempt[0])
+        return result
+
+    def test_caso_exato_do_auditor_spans_vazios(self):
+        result = self.assert_error({"data": [{"traceID": f"t{n}", "spans": [{}]} for n in range(4)]})
+        code, out = gate_exit(result)
+        self.assertEqual(1, code, out)
+        self.assertIn("FAIL inc06-traces-sem-cpf-salario", out)
+        self.assertIn("agora: ERROR", out)
+
+    def test_spans_nao_vazios_mas_insuficientes(self):
+        def drop(field):
+            return lambda t: [sp.pop(field) for sp in t["spans"]]
+        cases = {
+            "só operationName": lambda t: t.update(spans=[{"operationName": "ask"}]),
+            "sem spanID": drop("spanID"),
+            "sem operationName": drop("operationName"),
+            "sem processID": drop("processID"),
+            "sem tags": drop("tags"),
+            "sem references": drop("references"),
+            "processID inexistente": lambda t: t["spans"][0].update(processID="p9"),
+            "traceID do span diferente": lambda t: t["spans"][0].update(traceID="outro"),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.assert_error(with_ids(mutate))
+
+    def test_tipos_invalidos(self):
+        cases = {
+            "traceID numérico": lambda t: t.update(traceID=7),
+            "spans como objeto": lambda t: t.update(spans={"0": t["spans"][0]}),
+            "span como texto": lambda t: t["spans"].append("ask"),
+            "tags como objeto": lambda t: t["spans"][0].update(tags={"app.origin": "model"}),
+            "tag sem key": lambda t: t["spans"][0]["tags"].append({"value": "x"}),
+            "valor de tag composto": lambda t: t["spans"][0]["tags"].append({"key": "k", "value": {"a": 1}}),
+            "valor de tag ausente": lambda t: t["spans"][0]["tags"].append({"key": "k"}),
+            "references como texto": lambda t: t["spans"][0].update(references="CHILD_OF"),
+            "logs como texto": lambda t: t["spans"][0].update(logs="evento"),
+            "processes como lista": lambda t: t.update(processes=[t["processes"]["p1"]]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.assert_error(with_ids(mutate))
+
+    def test_metadados_insuficientes_para_ambiente_e_servico(self):
+        cases = {
+            "sem processes": lambda t: t.pop("processes"),
+            "processo sem tags": lambda t: t["processes"]["p1"].pop("tags"),
+            "processo sem ambiente": lambda t: t["processes"]["p1"].update(tags=[]),
+            "ambiente vazio": lambda t: t["processes"]["p1"].update(
+                tags=[{"key": "deployment.environment.name", "value": ""}]),
+            "processo sem serviceName": lambda t: t["processes"]["p1"].pop("serviceName"),
+            "dois ambientes no trace": lambda t: (
+                t["processes"].update(p2={"serviceName": "vereda-assistant",
+                                          "tags": [{"key": "deployment.environment.name", "value": "development"}]}),
+                t["spans"][1].update(processID="p2")),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.assert_error(with_ids(mutate))
+
+    def test_controle_valido_passa_e_aprova_o_gate(self):
+        result, _ = self.run_pii(with_ids(lambda t: None))
+        self.assertEqual("PASS", result["status"], result["reasons"])
+        evidence = next(s for s in result["steps"] if s["step"] == "jaeger_aggregate")
+        self.assertEqual(12, evidence["spans_examined"])
+        self.assertEqual({"production"}, set(evidence["content_capture_by_environment"]))
+        code, out = gate_exit(result)
+        self.assertEqual(0, code, out)
+        self.assertIn("gate: APROVADO", out)
+
+    def test_campos_opcionais_ausentes_nao_bloqueiam(self):
+        # logs, warnings, startTime e duration não são usados pela avaliação: a ausência não vira ERROR.
+        result, _ = self.run_pii(with_ids(lambda t: [sp.update(logs=None) for sp in t["spans"]]))
+        self.assertEqual("PASS", result["status"], result["reasons"])
+
+    def test_development_com_conteudo_passa_e_production_com_conteudo_falha(self):
+        dev = with_ids(lambda t: (t["processes"]["p1"].update(
+            tags=[{"key": "deployment.environment.name", "value": "development"}]),
+            t["spans"][0]["tags"].append({"key": "gen_ai.input.messages", "value": "[CPF REDIGIDO]"})))
+        self.assertEqual("PASS", self.run_pii(dev)[0]["status"])
+        prod = with_ids(lambda t: t["spans"][0]["tags"].append({"key": "app.question", "value": "Quantos dias?"}))
+        result, _ = self.run_pii(prod)
+        self.assertEqual("FAIL", result["status"])
+        self.assertIn("production com conteúdo", result["reasons"][0])
+        code, out = gate_exit(result)
+        self.assertEqual(1, code, out)
+
+    def test_dado_sensivel_em_trace_valido_falha(self):
+        result, _ = self.run_pii(with_ids(lambda t: t["spans"][1]["tags"].append(
+            {"key": "app.hr.note", "value": "CPF 418.273.905-61"})))
+        self.assertEqual("FAIL", result["status"])
+        self.assertIn("CPF encontrado", result["reasons"][0])
+        self.assertNotIn("418.273.905-61", json.dumps(result, ensure_ascii=False))
 
 
 class SpansEvaluatorTest(unittest.TestCase):
