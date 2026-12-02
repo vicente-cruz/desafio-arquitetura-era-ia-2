@@ -246,6 +246,193 @@ class PrivacyStructureTest(unittest.TestCase):
         self.assertNotIn("418.273.905-61", json.dumps(result, ensure_ascii=False))
 
 
+CAPTURE_ITEM = next(i for i in suite.load_items() if i["id"] == "inc06-captura-conforme-ambiente")
+ENV = "deployment.environment.name"
+
+
+def env_tags(*values):
+    return [{"key": ENV, "value": v} for v in values]
+
+
+def set_env(trace_, tags_):
+    trace_["processes"]["p1"]["tags"] = tags_
+
+
+def add_question(trace_):
+    trace_["spans"][0]["tags"].append({"key": "app.question", "value": "pergunta de controle"})
+
+
+class EnvironmentContractTest(unittest.TestCase):
+    """Contrato do ambiente (auditoria residual): exatamente uma declaração por processo referenciado, valor
+    'production' ou 'development' exato, um só ambiente por trace, independente da ordem das tags. Fora
+    disso é ERROR, com ou sem conteúdo capturado; nunca PASS nem FAIL."""
+
+    run_pii = PrivacyEvaluatorTest.run_pii
+
+    INVALID = {
+        "ausente": [],
+        "texto vazio": env_tags(""),
+        "só espaços": env_tags(" "),
+        "espaços e tabulação": env_tags(" \t "),
+        "nulo": env_tags(None),
+        "número": env_tags(1),
+        "booleano": env_tags(True),
+        "lista": env_tags(["production"]),
+        "desconhecido": env_tags("staging"),
+        "abreviado": env_tags("dev"),
+        "capitalizado": env_tags("Production"),
+        "maiúsculas": env_tags("DEVELOPMENT"),
+        "espaço antes": env_tags(" production"),
+        "espaço depois": env_tags("development "),
+        "duplicado igual": env_tags("production", "production"),
+        "auditor: production depois development": env_tags("production", "development"),
+        "auditor: development depois production": env_tags("development", "production"),
+    }
+
+    def assert_error(self, body, label):
+        result, _ = self.run_pii(body)
+        self.assertEqual("ERROR", result["status"], (label, result["reasons"]))
+        attempt = [st for st in result["steps"] if st["step"] == "jaeger_aggregate"]
+        self.assertEqual([False], [st["query_ok"] for st in attempt], label)
+        self.assertTrue(attempt[0]["motivo"], label)
+        code, out = gate_exit(result)
+        self.assertEqual(1, code, (label, out))
+        self.assertIn("FAIL inc06-traces-sem-cpf-salario", out, label)
+        self.assertIn("agora: ERROR", out, label)
+
+    def test_ambiente_invalido_ou_ambiguo_e_error_com_e_sem_conteudo(self):
+        for label, tags_ in self.INVALID.items():
+            for content in (False, True):
+                with self.subTest(case=label, conteudo=content):
+                    def mutate(t, tags_=tags_, content=content):
+                        if t["traceID"] == "t0":
+                            set_env(t, copy.deepcopy(tags_))
+                            if content:
+                                add_question(t)
+                    self.assert_error(with_ids(mutate), f"{label} conteudo={content}")
+
+    def test_comando_do_auditor_nas_duas_ordens(self):
+        for order in (("production", "development"), ("development", "production")):
+            with self.subTest(order=order):
+                traces = [personal_trace(n) for n in range(4)]
+                set_env(traces[0], env_tags(*order))
+                add_question(traces[0])
+                self.assert_error({"data": traces}, str(order))
+
+    def test_processos_do_mesmo_trace_com_ambientes_diferentes(self):
+        for first, second in (("production", "development"), ("development", "production")):
+            for content in (False, True):
+                with self.subTest(p1=first, p2=second, conteudo=content):
+                    def mutate(t, first=first, second=second, content=content):
+                        set_env(t, env_tags(first))
+                        t["processes"]["p2"] = {"serviceName": "vereda-assistant", "tags": env_tags(second)}
+                        t["spans"][1]["processID"] = "p2"
+                        if content:
+                            add_question(t)
+                    self.assert_error(with_ids(mutate), f"{first}/{second}")
+
+    def test_ordem_das_tags_nao_altera_a_decisao(self):
+        others = [{"key": "service.name", "value": "vereda-assistant"}, {"key": "host.name", "value": "app"}]
+        for env, content, expected in (("production", False, "PASS"), ("production", True, "FAIL"),
+                                       ("development", True, "PASS")):
+            outcomes = set()
+            for position in range(3):
+                tags_ = copy.deepcopy(others)
+                tags_.insert(position, {"key": ENV, "value": env})
+
+                def mutate(t, tags_=tags_, content=content):
+                    set_env(t, copy.deepcopy(tags_))
+                    if content:
+                        add_question(t)
+                outcomes.add(self.run_pii(with_ids(mutate))[0]["status"])
+            with self.subTest(env=env, conteudo=content):
+                self.assertEqual({expected}, outcomes)
+
+    def test_processo_sem_referencia_nao_decide_o_ambiente(self):
+        # Um processo listado mas não usado por nenhum span não participa da identificação.
+        def mutate(t):
+            t["processes"]["p9"] = {"serviceName": "outro", "tags": env_tags("staging")}
+        self.assertEqual("PASS", self.run_pii(with_ids(mutate))[0]["status"])
+
+    def test_traces_validos_de_production_e_development_na_mesma_busca(self):
+        def mutate(t):
+            if t["traceID"] in ("t2", "t3"):
+                set_env(t, env_tags("development"))
+                add_question(t)  # conteúdo permitido em development
+        result, _ = self.run_pii(with_ids(mutate))
+        self.assertEqual("PASS", result["status"], result["reasons"])
+        evidence = next(st for st in result["steps"] if st["step"] == "jaeger_aggregate")
+        self.assertEqual({"development": {"traces": 2, "traces_with_content": 2},
+                          "production": {"traces": 2, "traces_with_content": 0}},
+                         evidence["content_capture_by_environment"])
+        self.assertEqual(0, gate_exit(result)[0])
+
+    def test_conteudo_em_production_falha_inclusive_em_evento_de_span(self):
+        cases = {
+            "atributo": lambda t: add_question(t) if t["traceID"] == "t1" else None,
+            "evento (logs)": lambda t: t["spans"][0].update(logs=[{"timestamp": 1, "fields": [
+                {"key": "gen_ai.input.messages", "value": "[...]"}]}]) if t["traceID"] == "t1" else None,
+        }
+        for label, mutate in cases.items():
+            with self.subTest(onde=label):
+                result, _ = self.run_pii(with_ids(mutate))
+                self.assertEqual("FAIL", result["status"], result["reasons"])
+                self.assertIn("1 trace(s) de production com conteúdo", result["reasons"][0])
+                self.assertEqual(1, gate_exit(result)[0])
+
+    def test_cpf_ou_salario_em_trace_valido_falha(self):
+        for label, value in (("CPF", "CPF 418.273.905-61"), ("salário", "Salário: R$ 7.400,00")):
+            for env in ("production", "development"):
+                with self.subTest(dado=label, env=env):
+                    def mutate(t, value=value, env=env):
+                        set_env(t, env_tags(env))
+                        if t["traceID"] == "t0":
+                            t["spans"][1]["tags"].append({"key": "app.hr.note", "value": value})
+                    result, _ = self.run_pii(with_ids(mutate))
+                    self.assertEqual("FAIL", result["status"], result["reasons"])
+                    self.assertNotIn(value.split()[-1], json.dumps(result, ensure_ascii=False))
+
+    def test_eventos_ilegiveis_e_trace_repetido_sao_error(self):
+        cases = {
+            "evento sem fields legíveis": lambda d: d["data"][0]["spans"][0].update(logs=[{"fields": "x"}]),
+            "evento que não é objeto": lambda d: d["data"][0]["spans"][0].update(logs=["x"]),
+            "trace repetido": lambda d: d["data"].append(copy.deepcopy(d["data"][0])),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(case=label):
+                body = with_ids(lambda t: None)
+                mutate(body)
+                self.assert_error(body, label)
+
+    def test_salario_ilegivel_no_hr_fake_e_error(self):
+        for salary in ("", "R$ ", None, "a combinar"):
+            with self.subTest(salary=salary):
+                individual = iter([personal_trace(n) for n in range(len(PII_ITEM["steps"]))])
+                with mock.patch.dict(suite.STEPS, {"ask": fake_ask}), \
+                        mock.patch.object(suite, "find_trace", side_effect=lambda ask: next(individual)), \
+                        mock.patch.object(suite, "hr_employee", side_effect=lambda t, e: {
+                            "salary": salary if e == "B001" else SALARIES[e]}), \
+                        mock.patch.object(suite, "http", return_value=(200, with_ids(lambda t: None))):
+                    result = suite.run_item(PII_ITEM, {})
+                self.assertEqual("ERROR", result["status"], result["reasons"])
+
+    def test_politica_de_captura_usa_o_mesmo_contrato(self):
+        def run_capture(tags_):
+            t = personal_trace(0)
+            set_env(t, tags_)
+            with mock.patch.dict(suite.STEPS, {"ask": fake_ask}), \
+                    mock.patch.object(suite, "find_trace", return_value=t):
+                report = {}
+                return suite.run_item(CAPTURE_ITEM, report), report
+        for label, tags_ in self.INVALID.items():
+            with self.subTest(case=label):
+                result, report = run_capture(copy.deepcopy(tags_))
+                self.assertEqual("ERROR", result["status"], result["reasons"])
+                self.assertNotIn("app_env", report)
+        result, report = run_capture(env_tags("production"))
+        self.assertEqual(("PASS", "production"), (result["status"], report["app_env"]), result["reasons"])
+
+
 class SpansEvaluatorTest(unittest.TestCase):
     """F6: gravação no cache (cache.store) não substitui o span de consulta ao cache."""
 
