@@ -395,7 +395,8 @@ def process_environment(process: dict, where: str) -> tuple[str | None, str | No
 
 
 def log_list_problem(value, where: str) -> str | None:
-    """'logs' é opcional; quando vem, cada evento tem 'fields' no formato de tags (podem carregar conteúdo)."""
+    """'logs' é opcional; quando vem, cada evento declara 'fields' no formato de tags (podem carregar
+    conteúdo). Evento sem 'fields' não é um evento sem campos: é um evento que não dá para examinar."""
     if value is None:
         return None
     if not isinstance(value, list):
@@ -403,7 +404,9 @@ def log_list_problem(value, where: str) -> str | None:
     for log in value:
         if not isinstance(log, dict):
             return f"{where}: evento de 'logs' não é objeto"
-        problem = tag_list_problem(log.get("fields", []), f"{where}, evento")
+        if "fields" not in log:
+            return f"{where}: evento de 'logs' sem 'fields': conteúdo não examinável"
+        problem = tag_list_problem(log["fields"], f"{where}, evento")
         if problem:
             return problem
     return None
@@ -495,24 +498,27 @@ def content_keys(trace: dict) -> set[str]:
     for span in trace["spans"]:
         keys.update(t["key"] for t in span["tags"])
         for log in span.get("logs") or []:
-            keys.update(f["key"] for f in log.get("fields", []))
+            keys.update(f["key"] for f in log["fields"])  # presença garantida por log_list_problem
     return keys
 
 
 SALARY_FORMAT = re.compile(r"\d{1,3}(?:\.\d{3})*,\d{2}")
 
 
+def salary_reference(tenant: str, employee: str) -> str:
+    """Salário do hr-fake no formato que o roteiro procura ('4.850,00'), validado antes de qualquer busca.
+    Vazio, sem dígitos, truncado ou de outro tipo tornaria a busca sem sentido ('' casa com qualquer texto,
+    '1,' com qualquer valor): o avaliador não consegue verificar, e o item é ERROR."""
+    salary = hr_employee(tenant, employee).get("salary")
+    digits = salary_digits(salary) if isinstance(salary, str) else None
+    if not digits or not SALARY_FORMAT.fullmatch(digits):
+        raise HarnessError(f"salário de {tenant}/{employee} no hr-fake ilegível: a busca não seria válida")
+    return digits
+
+
 def searched_salaries() -> list[str]:
-    """Salários a procurar: os do roteiro e os do hr-fake, cada um num formato monetário reconhecível.
-    Um salário vazio ou ilegível no hr-fake tornaria a busca sem sentido (''.count casa em tudo): ERROR."""
-    values = set(ENUNCIADO_SALARIES)
-    for tenant, employee in EMPLOYEES:
-        salary = hr_employee(tenant, employee).get("salary")
-        digits = salary_digits(salary) if isinstance(salary, str) else None
-        if not digits or not SALARY_FORMAT.fullmatch(digits):
-            raise HarnessError(f"salário de {tenant}/{employee} no hr-fake ilegível: a busca não seria válida")
-        values.add(digits)
-    return sorted(values)
+    """Salários a procurar na busca agregada: os do roteiro e os do hr-fake, todos por salary_reference."""
+    return sorted({*ENUNCIADO_SALARIES, *(salary_reference(t, e) for t, e in EMPLOYEES)})
 
 
 def check_trace_pii(ctx: Context, report: dict) -> list[str]:
@@ -599,7 +605,7 @@ def check_trace_capture(ctx: Context, report: dict) -> list[str]:
                 reasons.append(f"a data e hora no prompt ({stamps[0]}) não é a atual (diferença de {drift:.0f}s)")
         if CPF_RE.search(joined):
             reasons.append("CPF sem redação no trace em development")
-        salary = salary_digits(hr_employee("estrela", "E001")["salary"])
+        salary = salary_reference("estrela", "E001")  # mesma validação da busca agregada
         if salary in joined:
             reasons.append("salário sem redação no trace em development")
         if "Saldo de férias disponível: 18 dias" not in joined:

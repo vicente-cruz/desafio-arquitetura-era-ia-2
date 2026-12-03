@@ -433,6 +433,133 @@ class EnvironmentContractTest(unittest.TestCase):
         self.assertEqual(("PASS", "production"), (result["status"], report["app_env"]), result["reasons"])
 
 
+def capture_trace(env="development", leak=None, logs=None):
+    """Trace do /ask conforme a política do ambiente: em development, mensagens com data e hora atuais,
+    pergunta, contexto não sensível e salário redigido; em production, nenhum conteúdo."""
+    t = personal_trace(0)
+    set_env(t, env_tags(env))
+    if env == "development":
+        now = suite.dt.datetime.now(suite.dt.timezone.utc).isoformat()
+        messages = (f"Você é o assistente ... Data e hora atual: {now}\nQUESTION: Quantos dias de férias eu tenho?\n"
+                    "Saldo de férias disponível: 18 dias\nSalário: [SALÁRIO REDIGIDO]")
+        if leak:
+            messages += f"\nSalário: {leak}"
+        t["spans"][0]["tags"].append({"key": "gen_ai.input.messages", "value": messages})
+    if logs is not None:
+        t["spans"][0]["logs"] = logs
+    return t
+
+
+DEFAULT = object()
+
+
+def run_capture(trace_, salary=DEFAULT):
+    hr = {"salary": SALARIES["E001"] if salary is DEFAULT else salary}
+    with mock.patch.dict(suite.STEPS, {"ask": fake_ask}), \
+            mock.patch.object(suite, "find_trace", return_value=trace_), \
+            mock.patch.object(suite, "hr_employee", side_effect=lambda t, e: dict(hr)):
+        return suite.run_item(CAPTURE_ITEM, {})
+
+
+def run_pii_with_salary(salary, mutate=lambda t: None):
+    individual = iter([personal_trace(n) for n in range(len(PII_ITEM["steps"]))])
+    with mock.patch.dict(suite.STEPS, {"ask": fake_ask}), \
+            mock.patch.object(suite, "find_trace", side_effect=lambda ask: next(individual)), \
+            mock.patch.object(suite, "hr_employee", side_effect=lambda t, e: {
+                "salary": salary if e == "E001" else SALARIES[e]}), \
+            mock.patch.object(suite, "http", return_value=(200, with_ids(mutate))):
+        return suite.run_item(PII_ITEM, {})
+
+
+class EventFieldsTest(unittest.TestCase):
+    """F2.1 (auditoria de encerramento): evento presente sem 'fields' não é examinável; ausência de 'logs',
+    lista vazia e 'fields' vazio continuam válidos."""
+
+    run_pii = PrivacyEvaluatorTest.run_pii
+    CASES = [  # (rótulo, logs do primeiro span do trace t0, estado esperado, exit esperado do gate)
+        ("logs ausente", None, "PASS", 0),
+        ("logs vazio", [], "PASS", 0),
+        ("evento com fields vazio", [{"timestamp": 1, "fields": []}], "PASS", 0),
+        ("evento sem fields (auditor)", [{"timestamp": 1}], "ERROR", 1),
+        ("evento com fields nulo", [{"timestamp": 1, "fields": None}], "ERROR", 1),
+        ("evento com fields objeto", [{"timestamp": 1, "fields": {"event": "x"}}], "ERROR", 1),
+        ("evento com campo sem valor", [{"timestamp": 1, "fields": [{"key": "event"}]}], "ERROR", 1),
+        ("um evento bom e um sem fields", [{"timestamp": 1, "fields": []}, {"timestamp": 2}], "ERROR", 1),
+        ("evento examinável, conteúdo permitido",
+         [{"timestamp": 1, "fields": [{"key": "event", "value": "cache.miss"}]}], "PASS", 0),
+        ("evento examinável, conteúdo proibido",
+         [{"timestamp": 1, "fields": [{"key": "gen_ai.input.messages", "value": "[...]"}]}], "FAIL", 1),
+    ]
+
+    def test_busca_agregada(self):
+        for label, logs, status, code in self.CASES:
+            with self.subTest(case=label):
+                def mutate(t, logs=logs):
+                    if t["traceID"] == "t0" and logs is not None:
+                        t["spans"][0]["logs"] = copy.deepcopy(logs)
+                result, _ = self.run_pii(with_ids(mutate))
+                self.assertEqual(status, result["status"], result["reasons"])
+                gate_code, out = gate_exit(result)
+                self.assertEqual(code, gate_code, out)
+                self.assertIn(f"inc06-traces-sem-cpf-salario (INC-06)", out)
+                self.assertIn(f"agora: {status}", out.split("inc06-traces-sem-cpf-salario")[1].splitlines()[0])
+
+    def test_item_de_captura_usa_a_mesma_validacao(self):
+        for label, logs, status, _ in self.CASES:
+            if status != "ERROR":
+                continue
+            with self.subTest(case=label):
+                result = run_capture(capture_trace(logs=copy.deepcopy(logs)))
+                self.assertEqual("ERROR", result["status"], result["reasons"])
+
+
+class SalaryReferenceTest(unittest.TestCase):
+    """F2.2 (auditoria de encerramento): a referência salarial do hr-fake passa por uma só validação
+    (suite.salary_reference) nos dois avaliadores que a usam; nenhuma busca roda com referência inválida."""
+
+    INVALID = ["", "R$ ", "a combinar", "R$ 1,xx", "1,", "4.850", None, 4850]
+
+    def test_referencia_invalida_e_error_nos_dois_avaliadores(self):
+        for salary in self.INVALID:
+            with self.subTest(avaliador="captura", salary=salary):
+                result = run_capture(capture_trace(), salary)
+                self.assertEqual("ERROR", result["status"], result["reasons"])
+                code, out = gate_exit(result)
+                self.assertEqual(1, code, out)
+                self.assertIn("FAIL inc06-captura-conforme-ambiente", out)
+                self.assertIn("agora: ERROR", out.split("inc06-captura-conforme-ambiente")[1].splitlines()[0])
+            with self.subTest(avaliador="busca agregada", salary=salary):
+                result = run_pii_with_salary(salary)
+                self.assertEqual("ERROR", result["status"], result["reasons"])
+                code, out = gate_exit(result)
+                self.assertEqual(1, code, out)
+                self.assertIn("FAIL inc06-traces-sem-cpf-salario", out)
+
+    def test_referencia_valida_sem_exposicao_passa_e_com_exposicao_falha(self):
+        exposed = SALARIES["E001"]
+        cases = {
+            "captura, development conforme": (run_capture(capture_trace()), "PASS", 0),
+            "captura, development com salário exposto": (run_capture(capture_trace(leak=exposed)), "FAIL", 1),
+            "captura, production conforme": (run_capture(capture_trace(env="production")), "PASS", 0),
+            "busca agregada conforme": (run_pii_with_salary(exposed), "PASS", 0),
+            "busca agregada com salário exposto": (run_pii_with_salary(exposed, lambda t: t["spans"][1]["tags"].append(
+                {"key": "app.hr.note", "value": f"Salário: {exposed}"}) if t["traceID"] == "t0" else None), "FAIL", 1),
+        }
+        for label, (result, status, code) in cases.items():
+            with self.subTest(case=label):
+                self.assertEqual(status, result["status"], result["reasons"])
+                self.assertEqual(code, gate_exit(result)[0])
+
+    def test_um_unico_ponto_de_validacao(self):
+        for salary in self.INVALID:
+            with self.subTest(salary=salary), \
+                    mock.patch.object(suite, "hr_employee", return_value={"salary": salary}):
+                with self.assertRaises(suite.HarnessError):
+                    suite.salary_reference("estrela", "E001")
+        with mock.patch.object(suite, "hr_employee", return_value={"salary": "R$ 4.850,00"}):
+            self.assertEqual("4.850,00", suite.salary_reference("estrela", "E001"))
+
+
 class SpansEvaluatorTest(unittest.TestCase):
     """F6: gravação no cache (cache.store) não substitui o span de consulta ao cache."""
 
